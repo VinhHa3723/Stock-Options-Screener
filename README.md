@@ -69,6 +69,22 @@ ADX was removed from the output. The functions are still in `indicators.py`
 Penny stocks (price below a threshold, $5 by default) are excluded
 automatically.
 
+## The summary cards
+
+The six cards at the top of the dashboard are clickable. Click one to list
+every stock in that category in a panel below the cards, whatever its score,
+with a **Side** column since a category can mix shorts and longs. Click the
+same card again, or **Close**, to hide it. The Short and Long tables still only
+show candidates scoring `--min-score` or higher.
+
+| Card | Stocks listed |
+|---|---|
+| Full-confluence setups | Short or long side with a score of 4 |
+| Confirmed re-entry triggers | `SHORT_TRIGGER` or `LONG_TRIGGER` |
+| Strong short / Strong long signals | `STRONG_SHORT` / `STRONG_LONG` |
+| On watch | `WATCH_SHORT` or `WATCH_LONG` |
+| Total tickers | Every ticker with usable data |
+
 ## The Earnings column
 
 Every ticker listed in the dashboard also gets an **Earnings** column, so you

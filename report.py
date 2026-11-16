@@ -67,8 +67,31 @@ TABLE_COLUMNS = [
 ]
 
 
-def _table_columns(show_earnings: bool) -> list[tuple[str, bool]]:
-    return [c for c in TABLE_COLUMNS if show_earnings or c[0] != "Earnings"]
+def _table_columns(show_earnings: bool, show_side: bool = False) -> list[tuple[str, bool]]:
+    columns = [c for c in TABLE_COLUMNS if show_earnings or c[0] != "Earnings"]
+    if show_side:
+        # The category panel can mix both sides, so it says which each row is.
+        columns.insert(1, ("Side", False))
+    return columns
+
+
+# The summary cards' categories: key -> (panel title, rule picking its rows
+# from the results). A card's number and the rows its panel lists both come
+# from the same rule, so they always agree.
+CARD_CATEGORIES = {
+    "full_confluence": (
+        "Full-confluence setups (4/4)",
+        lambda df: df["side"].isin(["SHORT", "LONG"]) & (df["score"] == 4),
+    ),
+    "triggers": (
+        "Confirmed re-entry triggers",
+        lambda df: df["trigger"].isin(["SHORT_TRIGGER", "LONG_TRIGGER"]),
+    ),
+    "strong_short": ("Strong short signals", lambda df: df["signal"] == "STRONG_SHORT"),
+    "strong_long": ("Strong long signals", lambda df: df["signal"] == "STRONG_LONG"),
+    "watch": ("On watch", lambda df: df["signal"].isin(["WATCH_SHORT", "WATCH_LONG"])),
+    "all": ("All tickers with usable data", lambda df: pd.Series(True, index=df.index)),
+}
 
 
 def write_csv(df: pd.DataFrame, output_path: str) -> str:
@@ -385,6 +408,31 @@ def _rows_for(df: pd.DataFrame, side: str, min_score: int = 3) -> tuple[list[dic
     return subset.to_dict(orient="records"), len(on_side)
 
 
+def _category_masks(df: pd.DataFrame) -> dict[str, pd.Series]:
+    """{category key: boolean mask over df}, from CARD_CATEGORIES."""
+    return {
+        key: rule(df).fillna(False).astype(bool) if not df.empty else pd.Series(dtype=bool)
+        for key, (_, rule) in CARD_CATEGORIES.items()
+    }
+
+
+def _category_rows(df: pd.DataFrame, masks: dict[str, pd.Series]) -> list[dict]:
+    """Every ticker once, for the category panel, each tagged with the
+    categories it belongs to (space-separated, for data-cats). Sorted by score,
+    then the most stretched RSI (furthest from 50), both highest first."""
+    if df.empty:
+        return []
+    stretch = (pd.to_numeric(df["rsi"], errors="coerce") - 50).abs().fillna(-1)
+    ordered = df.assign(_stretch=stretch).sort_values(
+        ["score", "_stretch"], ascending=[False, False], kind="mergesort"
+    )
+    rows = []
+    for index, record in zip(ordered.index, ordered.drop(columns="_stretch").to_dict(orient="records")):
+        record["categories"] = " ".join(key for key, mask in masks.items() if mask[index])
+        rows.append(record)
+    return rows
+
+
 HTML_TEMPLATE = r"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -469,6 +517,54 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   .stat.trigger .num { color: var(--gold); }
   .stat.confluence { background: rgba(201, 162, 39, 0.08); }
   .stat.confluence .num { color: var(--gold); }
+
+  /* Each card is a button that opens its category in the panel below. */
+  button.stat {
+    display: block;
+    width: 100%;
+    margin: 0;
+    border: 0;
+    border-radius: 0;
+    color: inherit;
+    font: inherit;
+    text-align: left;
+    cursor: pointer;
+  }
+  .stat .num, .stat .lbl, .stat .hint { display: block; }
+  .stat .hint {
+    margin-top: 10px;
+    font-size: 0.72rem;
+    font-weight: 500;
+    color: var(--text-muted);
+    opacity: 0.7;
+  }
+  button.stat:hover { background: var(--panel-raised); }
+  button.stat.trigger:hover, button.stat.confluence:hover { background: rgba(201, 162, 39, 0.14); }
+  button.stat:hover .hint { color: var(--gold); opacity: 1; }
+  button.stat:focus-visible { outline: 2px solid var(--gold); outline-offset: -2px; }
+  button.stat[aria-pressed="true"] {
+    background: rgba(201, 162, 39, 0.12);
+    box-shadow: inset 0 0 0 2px var(--gold);
+  }
+  button.stat[aria-pressed="true"] .hint { color: var(--gold); opacity: 1; }
+
+  .panel-actions { display: flex; align-items: center; gap: 10px; }
+  button.category-close {
+    background: none;
+    border: 1px solid var(--border);
+    border-radius: 3px;
+    color: var(--text-muted);
+    padding: 7px 14px;
+    font-family: 'Inter', sans-serif;
+    font-size: 0.85rem;
+    cursor: pointer;
+  }
+  button.category-close:hover { color: var(--text); border-color: var(--text-muted); }
+  button.category-close:focus-visible { outline: 2px solid var(--gold); outline-offset: 2px; }
+  tr.off-cat { display: none; }
+  .side { font-family: 'Inter', sans-serif; font-weight: 600; font-size: 0.8rem; }
+  .side-short { color: var(--rust); }
+  .side-long { color: var(--teal); }
 
   section.panel { margin-bottom: 40px; }
   .panel-head {
@@ -671,6 +767,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
   @media (max-width: 720px) {
     .stats { grid-template-columns: repeat(2, 1fr); }
+    .panel-head { flex-wrap: wrap; }
     h1.title { font-size: 2rem; }
     table { font-size: 0.78rem; }
     thead th, tbody td { padding: 8px 8px; }
@@ -687,32 +784,36 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     </div>
   </header>
 
+  {% macro card(key, css='') -%}
+    <button type="button" class="stat {{ css }}" data-cat="{{ key }}" data-title="{{ category_titles[key] }}" aria-pressed="false" aria-controls="category-panel">
+      <span class="num">{{ category_counts[key] }}</span>
+      <span class="lbl">{{ caller() }}</span>
+      <span class="hint">Click to view</span>
+    </button>
+  {%- endmacro %}
   <div class="stats">
-    <div class="stat confluence">
-      <div class="num">{{ full_short_count + full_long_count }}</div>
-      <div class="lbl">Full-confluence setups, 4/4 ({{ full_short_count }} short / {{ full_long_count }} long)</div>
-    </div>
-    <div class="stat trigger">
-      <div class="num">{{ short_trigger_count + long_trigger_count }}</div>
-      <div class="lbl">Confirmed re-entry triggers today ({{ short_trigger_count }} short / {{ long_trigger_count }} long)</div>
-    </div>
-    <div class="stat short">
-      <div class="num">{{ strong_short_count }}</div>
-      <div class="lbl">Strong short signals (RSI &ge; {{ rsi_overbought }} and price at/above upper band)</div>
-    </div>
-    <div class="stat long">
-      <div class="num">{{ strong_long_count }}</div>
-      <div class="lbl">Strong long signals (RSI &le; {{ rsi_oversold }} and price at/below lower band)</div>
-    </div>
-    <div class="stat watch">
-      <div class="num">{{ watch_count }}</div>
-      <div class="lbl">On watch — only one condition triggered</div>
-    </div>
-    <div class="stat">
-      <div class="num">{{ total_scanned }}</div>
-      <div class="lbl">Total tickers with usable data</div>
-    </div>
+    {% call card('full_confluence', 'confluence') %}Full-confluence setups, 4/4 ({{ full_short_count }} short / {{ full_long_count }} long){% endcall %}
+    {% call card('triggers', 'trigger') %}Confirmed re-entry triggers today ({{ short_trigger_count }} short / {{ long_trigger_count }} long){% endcall %}
+    {% call card('strong_short', 'short') %}Strong short signals (RSI &ge; {{ rsi_overbought }} and price at/above upper band){% endcall %}
+    {% call card('strong_long', 'long') %}Strong long signals (RSI &le; {{ rsi_oversold }} and price at/below lower band){% endcall %}
+    {% call card('watch', 'watch') %}On watch — only one condition triggered{% endcall %}
+    {% call card('all') %}Total tickers with usable data{% endcall %}
   </div>
+
+  <section class="panel category-panel" id="category-panel" aria-labelledby="category-title" hidden>
+    <div class="panel-head">
+      <div>
+        <h2 id="category-title"></h2>
+        <div class="panel-sub">Every score, not just {{ min_score }}/4 or higher &middot; highest score first, then most stretched RSI</div>
+      </div>
+      <div class="panel-actions">
+        <input type="text" class="filter" data-table="category-table" placeholder="Filter ticker…" aria-label="Filter ticker" />
+        <button type="button" class="category-close">Close</button>
+      </div>
+    </div>
+    <p class="empty-note category-empty" hidden>No stocks in this category today.</p>
+    {{ category_table }}
+  </section>
 
   <section class="panel">
     <div class="panel-head">
@@ -737,6 +838,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   </section>
 
   <footer>
+    <p>Click any of the cards at the top to list every stock in that category, whatever its score. The Short and Long tables only list candidates scoring {{ min_score }}/4 or higher.</p>
     <p>Signals come from price-only technical indicators (RSI-{{ rsi_period }}, {{ bb_period }}-day Bollinger Bands at {{ bb_std }}&sigma;, and {{ ma_periods }}-day moving averages) run against daily closing data. They flag stocks that look statistically stretched relative to their own recent history — not a prediction of what happens next, and not a recommendation to buy, sell, or trade any option. Verify a name's chart, news, earnings date, and options liquidity before acting, and size any position for the risk you're comfortable with.</p>
     <p>The <b>Score</b> counts how many of four criteria line up in the trade's direction, one point each: (1) RSI at the extreme, (2) price at/through the Bollinger Band, (3) <b>Volume</b> beating its {{ volume_avg_period }}-day SMA in the trade's direction (selling volume for a short, buying volume for a long, read from the candle's close vs open, currently &ge;{{ volume_ratio_min }}&times; the SMA), and (4) <b>Profile</b>: the close sitting within {{ vp_tolerance_pct }}% of the Volume Profile's POC or an HVN. A high score means more of your criteria agree. It is not a measured win rate.</p>
     <p>The volume profile is approximated from daily bars (each day's volume spread across its high-low range) over the prior {{ vp_lookback }} trading days in {{ vp_rows }} price rows, excluding today so today's volume can't create the node it's tested against. A true profile uses intraday trades, so treat nodes as zones, and compare against your own chart's profile settings, since a different lookback can move the POC.</p>
@@ -782,10 +884,19 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     inp.addEventListener('input', () => filterTable(inp));
   });
 
-  function sortTable(table, colIndex, numeric) {
+  // Re-append stock rows in this order, each with its detail row right after.
+  function placeRows(table, rows) {
     const tbody = table.tBodies[0];
-    const rows = stockRows(table);
     const details = detailRows(table);
+    rows.forEach(row => {
+      tbody.appendChild(row);
+      const detail = details.get(row.getAttribute('data-ticker'));
+      if (detail) tbody.appendChild(detail);
+    });
+  }
+
+  function sortTable(table, colIndex, numeric) {
+    const rows = stockRows(table);
     const headers = Array.from(table.tHead.rows[0].cells);
     const th = headers[colIndex];
     const asc = !th.classList.contains('sorted');
@@ -804,11 +915,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       }
       return asc ? String(av).localeCompare(String(bv)) : String(bv).localeCompare(String(av));
     });
-    rows.forEach(row => {
-      tbody.appendChild(row);
-      const detail = details.get(row.getAttribute('data-ticker'));
-      if (detail) tbody.appendChild(detail);
-    });
+    placeRows(table, rows);
   }
 
   document.querySelectorAll('table.screen').forEach(table => {
@@ -827,6 +934,76 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       detail.hidden = !open;
     });
   });
+
+  // Summary cards. Each card opens the category panel, which shows the rows
+  // whose data-cats include the card's category; other rows get .off-cat.
+  // One category at a time: the same card again, or Close, hides the panel.
+  (function () {
+    const panel = document.getElementById('category-panel');
+    const table = document.getElementById('category-table');
+    if (!panel || !table) return;
+    const cards = Array.from(document.querySelectorAll('button.stat[data-cat]'));
+    const title = document.getElementById('category-title');
+    const filter = panel.querySelector('input.filter');
+    const emptyNote = panel.querySelector('.category-empty');
+    const scroller = table.closest('.table-scroll');
+
+    function pressCard(pressed) {
+      cards.forEach(card => {
+        const on = card === pressed;
+        card.setAttribute('aria-pressed', String(on));
+        card.querySelector('.hint').textContent = on ? 'Click to hide' : 'Click to view';
+      });
+    }
+
+    function openCategory(card) {
+      const key = card.getAttribute('data-cat');
+      pressCard(card);
+
+      // Back to the default order (score, then most stretched RSI), unfiltered.
+      const rows = stockRows(table);
+      rows.sort((a, b) => Number(a.getAttribute('data-order')) - Number(b.getAttribute('data-order')));
+      placeRows(table, rows);
+      Array.from(table.tHead.rows[0].cells).forEach(h => h.classList.remove('sorted', 'sorted-asc'));
+      filter.value = '';
+      filterTable(filter);
+
+      const details = detailRows(table);
+      let count = 0;
+      rows.forEach(row => {
+        const inCategory = (row.getAttribute('data-cats') || '').split(' ').includes(key);
+        row.classList.toggle('off-cat', !inCategory);
+        const detail = details.get(row.getAttribute('data-ticker'));
+        if (detail) detail.classList.toggle('off-cat', !inCategory);
+        if (inCategory) count += 1;
+      });
+
+      title.textContent = card.getAttribute('data-title') + ' — ' + count + (count === 1 ? ' stock' : ' stocks');
+      emptyNote.hidden = count > 0;
+      scroller.hidden = count === 0;
+      filter.hidden = count === 0;
+      panel.hidden = false;
+      panel.scrollIntoView({ block: 'nearest' });
+    }
+
+    function closeCategory() {
+      const pressed = cards.find(card => card.getAttribute('aria-pressed') === 'true');
+      pressCard(null);
+      panel.hidden = true;
+      return pressed;
+    }
+
+    cards.forEach(card => {
+      card.addEventListener('click', () => {
+        if (card.getAttribute('aria-pressed') === 'true') closeCategory();
+        else openCategory(card);
+      });
+    });
+    panel.querySelector('button.category-close').addEventListener('click', () => {
+      const pressed = closeCategory();
+      if (pressed) pressed.focus();
+    });
+  })();
 </script>
 </body>
 </html>
@@ -844,8 +1021,10 @@ TABLE_TEMPLATE = r"""
     {% for r in rows %}
     {% set has_details = show_earnings and r|has_earnings %}
     {% set detail_id = table_id ~ '-earnings-' ~ loop.index %}
-    <tr class="{{ r.signal|lower|replace('_', '-') }}{{ ' has-trigger' if r.trigger in ('SHORT_TRIGGER', 'LONG_TRIGGER') else '' }}" data-ticker="{{ r.ticker }}">
+    {# In the category panel every row starts hidden (off-cat) until a card shows its category. #}
+    <tr class="{{ r.signal|lower|replace('_', '-') }}{{ ' has-trigger' if r.trigger in ('SHORT_TRIGGER', 'LONG_TRIGGER') else '' }}{{ ' off-cat' if category_mode else '' }}" data-ticker="{{ r.ticker }}"{% if category_mode %} data-cats="{{ r.categories }}" data-order="{{ loop.index }}"{% endif %}>
       <td class="ticker-cell"><a href="{{ r.ticker|chart_url }}" target="_blank" rel="noopener noreferrer">{{ r.ticker }}</a></td>
+      {% if category_mode %}<td data-sort="{{ r.side }}">{% if r.side == 'SHORT' %}<span class="side side-short">Short</span>{% elif r.side == 'LONG' %}<span class="side side-long">Long</span>{% else %}<span class="muted">—</span>{% endif %}</td>{% endif %}
       <td data-sort="{{ r.score }}"><span class="score s{{ r.score }}">{{ r.score }}/4</span></td>
       <td data-sort="{{ r.close }}">${{ '%.2f'|format(r.close) }}</td>
       <td data-sort="{{ r.pct_change_1d }}">{{ r.pct_change_1d|pct }}</td>
@@ -860,12 +1039,13 @@ TABLE_TEMPLATE = r"""
       <td><span class="tag {{ trigger_class.get(r.trigger, 'trig-none') }}">{{ trigger_labels.get(r.trigger, r.trigger) }}</span></td>
     </tr>
     {% if has_details %}
-    <tr class="earn-detail {{ r.signal|lower|replace('_', '-') }}" id="{{ detail_id }}" data-detail-for="{{ r.ticker }}" hidden>
+    <tr class="earn-detail {{ r.signal|lower|replace('_', '-') }}{{ ' off-cat' if category_mode else '' }}" id="{{ detail_id }}" data-detail-for="{{ r.ticker }}" hidden>
       <td colspan="{{ columns|length }}">{{ r|earnings_panel }}</td>
     </tr>
     {% endif %}
     {% else %}
-    <tr><td colspan="{{ columns|length }}" class="empty-note">No setups scored {{ min_score }}/4 or higher today.</td></tr>
+    {# The category panel has its own empty message outside the table. #}
+    {% if not category_mode %}<tr><td colspan="{{ columns|length }}" class="empty-note">No setups scored {{ min_score }}/4 or higher today.</td></tr>{% endif %}
     {% endfor %}
   </tbody>
 </table>
@@ -904,36 +1084,30 @@ def write_html_dashboard(
     env.filters["has_earnings"] = _has_earnings
     # --no-earnings leaves these columns out of the results altogether.
     show_earnings = "earnings_status" in df.columns
-    columns = _table_columns(show_earnings)
     table_tpl = env.from_string(TABLE_TEMPLATE)
     page_tpl = env.from_string(HTML_TEMPLATE)
 
     short_rows, short_total = _rows_for(df, "SHORT", min_score)
     long_rows, long_total = _rows_for(df, "LONG", min_score)
+    masks = _category_masks(df)
+    category_counts = {key: int(mask.sum()) for key, mask in masks.items()}
 
-    short_table_html = table_tpl.render(
-        table_id="short-table",
-        rows=short_rows,
-        min_score=min_score,
-        show_earnings=show_earnings,
-        columns=columns,
-        signal_labels=SIGNAL_LABELS,
-        trigger_labels=TRIGGER_LABELS,
-        trigger_class=TRIGGER_CSS_CLASS,
-    )
-    long_table_html = table_tpl.render(
-        table_id="long-table",
-        rows=long_rows,
-        min_score=min_score,
-        show_earnings=show_earnings,
-        columns=columns,
-        signal_labels=SIGNAL_LABELS,
-        trigger_labels=TRIGGER_LABELS,
-        trigger_class=TRIGGER_CSS_CLASS,
-    )
+    def render_table(table_id: str, rows: list[dict], category_mode: bool = False) -> str:
+        return table_tpl.render(
+            table_id=table_id,
+            rows=rows,
+            min_score=min_score,
+            show_earnings=show_earnings,
+            category_mode=category_mode,
+            columns=_table_columns(show_earnings, show_side=category_mode),
+            signal_labels=SIGNAL_LABELS,
+            trigger_labels=TRIGGER_LABELS,
+            trigger_class=TRIGGER_CSS_CLASS,
+        )
 
-    counts = df["signal"].value_counts().to_dict() if not df.empty else {}
-    trig_counts = df["trigger"].value_counts().to_dict() if not df.empty else {}
+    def in_category(key: str, column: str, value: str) -> int:
+        """How many of a category's rows have df[column] == value."""
+        return int((masks[key] & (df[column] == value)).sum()) if not df.empty else 0
 
     html = page_tpl.render(
         generated_date=dt.datetime.now().strftime("%B %d, %Y at %I:%M %p"),
@@ -955,20 +1129,20 @@ def write_html_dashboard(
         earnings_recent_days=earnings_recent_days,
         earnings_soon_days=earnings_soon_days,
         earnings_history_quarters=HISTORY_QUARTERS,
-        full_short_count=int(((df["side"] == "SHORT") & (df["score"] == 4)).sum()) if not df.empty else 0,
-        full_long_count=int(((df["side"] == "LONG") & (df["score"] == 4)).sum()) if not df.empty else 0,
-        strong_short_count=counts.get("STRONG_SHORT", 0),
-        strong_long_count=counts.get("STRONG_LONG", 0),
-        watch_count=counts.get("WATCH_SHORT", 0) + counts.get("WATCH_LONG", 0),
-        short_trigger_count=trig_counts.get("SHORT_TRIGGER", 0),
-        long_trigger_count=trig_counts.get("LONG_TRIGGER", 0),
+        category_counts=category_counts,
+        category_titles={key: title for key, (title, _) in CARD_CATEGORIES.items()},
+        full_short_count=in_category("full_confluence", "side", "SHORT"),
+        full_long_count=in_category("full_confluence", "side", "LONG"),
+        short_trigger_count=in_category("triggers", "trigger", "SHORT_TRIGGER"),
+        long_trigger_count=in_category("triggers", "trigger", "LONG_TRIGGER"),
         min_score=min_score,
         short_shown=len(short_rows),
         short_total=short_total,
         long_shown=len(long_rows),
         long_total=long_total,
-        short_table=short_table_html,
-        long_table=long_table_html,
+        short_table=render_table("short-table", short_rows),
+        long_table=render_table("long-table", long_rows),
+        category_table=render_table("category-table", _category_rows(df, masks), category_mode=True),
     )
 
     Path(output_path).write_text(html, encoding="utf-8")
