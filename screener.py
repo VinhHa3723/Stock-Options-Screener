@@ -77,7 +77,7 @@ def fetch_price_data(
                     df = raw
                 else:
                     df = raw[t]
-                df = df.dropna(how="all")
+                df = df.dropna(subset=["Close"])
                 if df.empty or "Close" not in df.columns:
                     failed.append(t)
                     continue
@@ -226,9 +226,6 @@ def run_screen(
                 "sma_200": round(float(last["sma_200"]), 2)
                 if not pd.isna(last.get("sma_200"))
                 else None,
-                "pct_from_sma_50": round(float(last["pct_from_sma_50"]), 2)
-                if not pd.isna(last.get("pct_from_sma_50"))
-                else None,
                 "trend": trend,
                 "touched_upper_band_today": bool(last.get("touched_upper_band")),
                 "touched_lower_band_today": bool(last.get("touched_lower_band")),
@@ -277,4 +274,7 @@ def run_screen(
     result_df = result_df.drop(columns=["_trig_rank", "_rank", "_rsi_extreme"]).reset_index(
         drop=True
     )
+    # The latest daily bar's date, so later steps (the Whales Scan) look at
+    # the same session. Kept in attrs, so it isn't a column or in the CSV.
+    result_df.attrs["session_date"] = max(df.index[-1] for df in price_data.values()).date()
     return result_df

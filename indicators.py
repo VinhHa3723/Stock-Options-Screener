@@ -397,10 +397,6 @@ def compute_all_indicators(
     for p in ma_periods:
         out[f"sma_{p}"] = sma(close, p)
 
-    # % distance of price from each moving average (extension from trend)
-    for p in ma_periods:
-        out[f"pct_from_sma_{p}"] = (close - out[f"sma_{p}"]) / out[f"sma_{p}"] * 100
-
     # Did price actually touch the band intraday? (uses High/Low if available)
     if "High" in out.columns:
         out["touched_upper_band"] = out["High"] >= out["bb_upper"]

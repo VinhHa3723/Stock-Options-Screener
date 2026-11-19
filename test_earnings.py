@@ -599,7 +599,6 @@ def results_frame():
             "rsi": [75.0, 25.0, 50.0, 70.0],
             "percent_b": [1.1, -0.1, 0.5, 0.9],
             "trend": ["Uptrend"] * 4,
-            "pct_from_sma_50": [1.0, 1.0, 1.0, 1.0],
             "volume_ratio": [1.2, 1.2, 1.2, 1.2],
             "vol_signal": ["SELLING", "BUYING", "NONE", "NONE"],
             "vp_node": ["POC", "HVN", "NONE", "NONE"],
@@ -675,12 +674,12 @@ class Dashboard(unittest.TestCase):
 
     def test_empty_table_colspan(self):
         df = merge_earnings(results_frame(), {})
-        self.assertIn('colspan="13"', self.render(df, min_score=4))
+        self.assertIn('colspan="12"', self.render(df, min_score=4))
 
     def test_without_earnings_columns_the_table_is_unchanged(self):
         page = self.render(results_frame(), min_score=4)
         self.assertNotIn(">Earnings</th>", page)
-        self.assertIn('colspan="12"', page)
+        self.assertIn('colspan="11"', page)
         self.assertNotIn("earnings-cell", page.split("<tbody>")[1])
 
     def test_tooltip_text_is_escaped(self):
@@ -784,7 +783,7 @@ class DetailPanel(unittest.TestCase):
     def test_colspan_matches_the_header(self):
         header = re.search(r"<thead>\s*<tr>(.*?)</tr>", self.table, re.S).group(1)
         columns = len(re.findall(r"<th[ >]", header))
-        self.assertEqual(columns, 13)
+        self.assertEqual(columns, 12)
         spans = re.findall(r'<tr class="earn-detail[^>]*>\s*<td colspan="(\d+)"', self.table)
         self.assertEqual(spans, [str(columns)] * 6)
 
@@ -867,7 +866,7 @@ class DetailPanel(unittest.TestCase):
         script = self.page.split("<script>")[1]
         self.assertIn("table.tBodies[0].rows", script)
         self.assertIn("details.get(row.getAttribute('data-ticker'))", script)
-        self.assertIn("if (detail) detail.style.display = display;", script)
+        self.assertIn("(details.get(ticker) || []).forEach(detail => { detail.style.display = display; });", script)
         self.assertIn("document.querySelectorAll('table.screen')", script)
 
 

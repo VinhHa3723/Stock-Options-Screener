@@ -55,7 +55,6 @@ def results_frame() -> pd.DataFrame:
             "rsi": [CASES[t][4] for t in tickers],
             "percent_b": [0.5] * len(tickers),
             "trend": ["Uptrend"] * len(tickers),
-            "pct_from_sma_50": [1.0] * len(tickers),
             "volume_ratio": [1.2] * len(tickers),
             "vol_signal": ["NONE"] * len(tickers),
             "vp_node": ["NONE"] * len(tickers),
@@ -195,7 +194,7 @@ class Cards(unittest.TestCase):
         self.assertRegex(table, r'id="category-table-earnings-1" data-detail-for="AAA" hidden>')
         header = re.search(r"<thead>.*?</thead>", table, re.S).group(0)
         columns = len(re.findall(r"<th[ >]", header))
-        self.assertEqual(columns, 14)
+        self.assertEqual(columns, 13)
         self.assertEqual(re.findall(r'<tr class="earn-detail[^>]*>\s*<td colspan="(\d+)"', table),
                          [str(columns)] * 2)
 
@@ -220,7 +219,7 @@ class Cards(unittest.TestCase):
         for expected in ("document.querySelectorAll('button.stat[data-cat]')",
                          ".split(' ').includes(key)",
                          "row.classList.toggle('off-cat', !inCategory)",
-                         "if (detail) detail.classList.toggle('off-cat', !inCategory)",
+                         ".forEach(detail => detail.classList.toggle('off-cat', !inCategory))",
                          "button.category-close"):
             self.assertIn(expected, script)
 

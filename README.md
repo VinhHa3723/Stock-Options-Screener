@@ -134,6 +134,68 @@ The CSV gets these columns, blank for tickers outside the dashboard:
 `revenue_currency`, `last_revenue_period_end`, `last_revenue_yoy_pct`,
 `last_revenue_current`, `next_revenue_estimate`.
 
+## The Whales Scan
+
+After the scan, the dashboard's candidates (plus any `--flow-tickers`) get a
+**Whales Scan** column: single trades worth at least `--block-min-dollars`
+($1,000,000 by default) in the most recent regular session, 9:30-16:00 ET.
+For example `4 prints · $12.3M · ▲ mostly buy (est.)`. Click **View whales
+scan** for the 5 largest prints (time, price, shares, value, likely side,
+exchange) and the opening/closing auction prints. Any `--flow-tickers` also
+get their own watchlist table, even if they weren't in the scan. Like the
+Earnings column, it's information only.
+
+### Setup: Alpaca keys
+
+The trades come from Alpaca's market data API, which is free:
+
+1. Make a free account at [alpaca.markets](https://alpaca.markets) and
+   generate an API key (Key ID and Secret Key).
+2. Create a file called `.env` in the project folder with:
+   ```
+   ALPACA_API_KEY_ID=your-key-id
+   ALPACA_API_SECRET_KEY=your-secret-key
+   ```
+   `.env` is in `.gitignore`, so the keys never get committed. Nothing in the
+   screener prints or saves them.
+3. Optional: `python probe_alpaca.py` checks what your plan allows (SIP and
+   IEX coverage for AAPL's last session).
+
+Alpaca's free plan includes the full consolidated tape (SIP) as long as the
+data is at least 15 minutes old, so a run during market hours stops 16
+minutes before now.
+
+### How prints are read
+
+- **Auctions:** opening/closing auction crosses (condition codes `O`, `5`,
+  `6`) are listed separately and not counted, since they're scheduled crosses
+  rather than someone's trade. The official open/close (`Q`, `M`) repeat the
+  same cross and are dropped so it isn't counted twice.
+- **Left out:** prints that don't reflect a live trade at that price and time:
+  average price (`W`, and `B` on tapes A/B), derivatively priced (`4`),
+  qualified contingent and contingent (`7`, `V`), late or out-of-sequence
+  (`Z`, `U`, `L`, `G`), prior reference price (`P`), stopped stock (`1`),
+  special settlement (`C`, `N`, `R`), corrected close (`9`), extended hours
+  (`T`), and any print Alpaca marks canceled, incorrect or corrected.
+- **Likely side is an estimate** (the tick rule): a trade above the last
+  different price counts as a likely buy, below it a likely sell. "Mostly"
+  needs 60% of the dollars.
+- Large funds often split orders into many small pieces, so this won't catch
+  everything.
+
+**Without keys** (or if Alpaca refuses SIP data), it falls back to Yahoo's
+1-minute bars and flags minutes with volume at least `--spike-mult` (10) times
+the session's median minute, e.g. `2 spikes · ~$8.1M · ▲ up`. Those are volume
+spikes, not individual trades, and the first 5 and last 10 minutes are marked
+open/close. Treat them with care: Yahoo's minute volumes are often wrong (on
+2026-11-17 it put 20.7M AAPL shares in one minute where the consolidated tape
+had 44K), so a minute holding more than 10% of the day's volume is dropped as
+bad data.
+
+The CSV gets `big_prints_count`, `big_prints_dollars`, `big_prints_buy_dollars`,
+`big_prints_sell_dollars` and `big_prints_source` (for the fallback, buy/sell
+hold the up/down minutes' dollars).
+
 ## Quick start
 
 ```bash
@@ -195,6 +257,10 @@ Full option list:
 | `--no-earnings` | off | Skip the earnings lookup entirely: no requests, no Earnings column, no earnings columns in the CSV |
 | `--earnings-recent-days` | `7` | Flag a candidate `JUST_REPORTED` if its last report was within this many calendar days |
 | `--earnings-soon-days` | `14` | Flag a candidate `UPCOMING` if its next report is within this many calendar days |
+| `--no-flow` | off | Skip the Whales Scan entirely: no requests, no Whales Scan column, no big_prints columns in the CSV |
+| `--flow-tickers` | — | Extra tickers for the Whales Scan, comma-separated (e.g. `PLTR,AAPL`) |
+| `--block-min-dollars` | `1000000` | A single trade worth at least this much counts as a big print |
+| `--spike-mult` | `10` | Fallback only: flag 1-minute bars with volume at least this multiple of the session's median minute |
 | `--history` | `2y` | how much price history to pull (needs enough for the 200-day MA) |
 | `--output-dir` | `output` | where to write the CSV/HTML |
 

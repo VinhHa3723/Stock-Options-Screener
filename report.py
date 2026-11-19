@@ -15,6 +15,14 @@ import pandas as pd
 from jinja2 import Environment, BaseLoader
 
 from earnings import HISTORY_FIELD, HISTORY_QUARTERS, short_date
+from whales import (
+    CLOSE_MINUTES,
+    DETAIL_FIELD,
+    OPEN_MINUTES,
+    SOURCE_ALPACA,
+    SOURCE_MINUTE,
+    SUSPECT_SHARE_OF_DAY,
+)
 
 SIGNAL_LABELS = {
     "STRONG_SHORT": "Strong short (overbought)",
@@ -58,17 +66,22 @@ TABLE_COLUMNS = [
     ("RSI", True),
     ("%B", True),
     ("Trend", False),
-    ("vs 50-MA", True),
     ("Signal", False),
     ("Volume", False),
     ("Profile", False),
     ("Earnings", True),
+    ("Whales Scan", True),
     ("Trigger", False),
 ]
 
 
-def _table_columns(show_earnings: bool, show_side: bool = False) -> list[tuple[str, bool]]:
-    columns = [c for c in TABLE_COLUMNS if show_earnings or c[0] != "Earnings"]
+def _table_columns(
+    show_earnings: bool, show_side: bool = False, show_whales: bool = False
+) -> list[tuple[str, bool]]:
+    columns = [
+        c for c in TABLE_COLUMNS
+        if (show_earnings or c[0] != "Earnings") and (show_whales or c[0] != "Whales Scan")
+    ]
     if show_side:
         # The category panel can mix both sides, so it says which each row is.
         columns.insert(1, ("Side", False))
@@ -95,8 +108,9 @@ CARD_CATEGORIES = {
 
 
 def write_csv(df: pd.DataFrame, output_path: str) -> str:
-    # The quarter history is a list per ticker for the dashboard, not a column.
-    df.drop(columns=[HISTORY_FIELD], errors="ignore").to_csv(output_path, index=False)
+    # The quarter history and the Whales Scan details are per-ticker lists and
+    # dicts for the dashboard, not columns.
+    df.drop(columns=[HISTORY_FIELD, DETAIL_FIELD], errors="ignore").to_csv(output_path, index=False)
     return output_path
 
 
@@ -394,6 +408,223 @@ def _earnings_panel(r: dict) -> str:
     )
 
 
+# Whales Scan side / minute direction -> (CSS class, symbol, label). Green and
+# red come with a symbol, so colour is never the only cue.
+WHALE_SIDE_STYLES = {
+    "buy": ("flow-buy", "▲", "likely buy"),
+    "sell": ("flow-sell", "▼", "likely sell"),
+    "unclear": ("flow-unclear", "", "unclear"),
+    "up": ("flow-buy", "▲", "up"),
+    "down": ("flow-sell", "▼", "down"),
+    "flat": ("flow-unclear", "", "flat"),
+}
+
+
+def _fmt_dollars_short(value) -> str:
+    """'$12.3M', '$1.25B', '$950K'."""
+    if _is_missing(value):
+        return "—"
+    size = abs(value)
+    if size >= 1e9:
+        return f"${value / 1e9:.2f}B"
+    if size >= 1e6:
+        return f"${value / 1e6:.1f}M"
+    if size >= 1e3:
+        return f"${value / 1e3:.0f}K"
+    return f"${value:,.0f}"
+
+
+def _side_html(side: str, label: str | None = None) -> str:
+    """'▲ likely buy' in green, '▼ likely sell' in red, or a muted label."""
+    css, symbol, text = WHALE_SIDE_STYLES.get(side, ("flow-unclear", "", str(side)))
+    mark = f'<span aria-hidden="true">{symbol}</span> ' if symbol else ""
+    return f'<span class="{css}">{mark}{html_lib.escape(label or text)}</span>'
+
+
+def _whale_detail(r: dict) -> dict | None:
+    detail = r.get(DETAIL_FIELD)
+    return detail if isinstance(detail, dict) else None
+
+
+def _has_whales(r: dict) -> bool:
+    """Anything to show in a detail row: at least one print or spike."""
+    count = r.get("big_prints_count")
+    return _whale_detail(r) is not None and not _is_missing(count) and count > 0
+
+
+def _fmt_whales_cell(r: dict) -> str:
+    """'4 prints · $12.3M · ▲ mostly buy (est.)' or '2 spikes · ~$8.1M · ▲ up',
+    or a dash when nothing qualifies or there's no data."""
+    if not _has_whales(r):
+        return '<span class="muted">—</span>'
+    detail = _whale_detail(r)
+    count = r["big_prints_count"]
+    total = _fmt_dollars_short(r["big_prints_dollars"])
+    mostly = detail["mostly"]
+    if detail["source"] == SOURCE_MINUTE:
+        lead = f"{count} spike{'s' if count != 1 else ''} · ~{total}"
+        direction = {"buy": "up", "sell": "down"}.get(mostly)
+        tail = _side_html(direction) if direction else '<span class="flow-unclear">mixed</span>'
+    else:
+        lead = f"{count} print{'s' if count != 1 else ''} · {total}"
+        tail = (_side_html(mostly, f"mostly {mostly} (est.)") if mostly in ("buy", "sell")
+                else '<span class="flow-unclear">mixed (est.)</span>')
+    return f"{lead} · {tail}"
+
+
+def _whales_tooltip(r: dict) -> str:
+    detail = _whale_detail(r)
+    if detail is None:
+        return "No Whales Scan data for this ticker"
+    buy = _fmt_dollars_short(r["big_prints_buy_dollars"])
+    sell = _fmt_dollars_short(r["big_prints_sell_dollars"])
+    if detail["source"] == SOURCE_MINUTE:
+        return (f"Up minutes {buy} · down minutes {sell}\n"
+                "1-minute volume spikes, not individual trades")
+    unclear = _fmt_dollars_short(detail["unclear_dollars"])
+    return (f"Likely buy {buy} · likely sell {sell} · unclear {unclear}\n"
+            "Buy/sell is a tick-rule estimate")
+
+
+def _share_text(part: float, total: float) -> str:
+    return f" ({part / total * 100:.0f}%)" if total else ""
+
+
+def _alpaca_panel(r: dict, detail: dict, session_label: str) -> str:
+    total = r["big_prints_dollars"]
+    buy, sell = r["big_prints_buy_dollars"], r["big_prints_sell_dollars"]
+    unclear = detail["unclear_dollars"]
+    summary = _detail_list([
+        ("Prints", str(r["big_prints_count"])),
+        ("Total", _fmt_dollars_short(total)),
+        ("Likely buy (est.)", _side_html("buy", _fmt_dollars_short(buy) + _share_text(buy, total))),
+        ("Likely sell (est.)", _side_html("sell", _fmt_dollars_short(sell) + _share_text(sell, total))),
+        ("Unclear", f'<span class="flow-unclear">{_fmt_dollars_short(unclear)}{_share_text(unclear, total)}</span>'),
+    ])
+
+    def print_rows(prints: list[dict], auction: bool) -> str:
+        rows = []
+        for p in prints:
+            label = (f'<span class="flow-unclear">{html_lib.escape(p["auction"])}</span>'
+                     if auction else _side_html(p["side"]))
+            rows.append(
+                "<tr>"
+                f"<td>{html_lib.escape(p['time'])}</td>"
+                f'<td class="n">{_fmt_price(p["price"])}</td>'
+                f'<td class="n">{p["shares"]:,}</td>'
+                f'<td class="n">{_fmt_dollars_short(p["dollars"])}</td>'
+                f"<td>{label}</td>"
+                f"<td>{html_lib.escape(str(p['exchange'] or '—'))}</td>"
+                "</tr>"
+            )
+        return "".join(rows)
+
+    def table(caption: str, prints: list[dict], auction: bool) -> str:
+        last = "Auction" if auction else "Side (est.)"
+        return (
+            f'<table class="earn-history whale-prints"><caption>{caption}</caption>'
+            '<thead><tr><th scope="col">Time (ET)</th><th scope="col" class="n">Price</th>'
+            '<th scope="col" class="n">Shares</th><th scope="col" class="n">Value</th>'
+            f'<th scope="col">{last}</th><th scope="col">Exchange</th></tr></thead>'
+            f"<tbody>{print_rows(prints, auction)}</tbody></table>"
+        )
+
+    top = detail["top"]
+    sections = [
+        f"<section><h3>Whales Scan</h3>{summary}</section>",
+        f"<section>{table(f'Largest {len(top)} print' + ('s' if len(top) != 1 else ''), top, False)}</section>",
+    ]
+    if detail["auctions"]:
+        sections.append(
+            f"<section>{table('Auction prints (listed, not counted above)', detail['auctions'], True)}</section>"
+        )
+    note = (
+        f"Single trades worth at least ${detail['min_dollars']:,.0f} in the "
+        f"{html_lib.escape(session_label or 'latest session')}, from {SOURCE_ALPACA}. "
+        "Buy/sell is a tick-rule estimate (a trade above the last different price "
+        "counts as a likely buy), not who actually traded."
+    )
+    if detail["excluded_big"]:
+        note += (f" {detail['excluded_big']} print{'s' if detail['excluded_big'] != 1 else ''} this "
+                 "big were left out as average-price, derivatively priced, contingent, late, "
+                 "out-of-sequence or corrected.")
+    return (f'<div class="earn-panel whale-panel"><div class="earn-panel-cols">{"".join(sections)}'
+            f'</div><p class="earn-note">{note}</p></div>')
+
+
+def _minute_panel(r: dict, detail: dict, session_label: str) -> str:
+    up, down = r["big_prints_buy_dollars"], r["big_prints_sell_dollars"]
+    summary = _detail_list([
+        ("Spikes", str(r["big_prints_count"])),
+        ("Approx. value", "~" + _fmt_dollars_short(r["big_prints_dollars"])),
+        ("Up minutes", _side_html("up", _fmt_dollars_short(up))),
+        ("Down minutes", _side_html("down", _fmt_dollars_short(down))),
+        ("Median minute", f'<span class="mono">{detail["median_volume"]:,}</span> shares'),
+    ])
+    rows = []
+    for s in detail["top"]:
+        window = (f' <span class="tag whale-window">{s["window"]}</span>' if s["window"] else "")
+        rows.append(
+            "<tr>"
+            f"<td>{html_lib.escape(s['time'])}{window}</td>"
+            f'<td class="n">{s["volume"]:,}</td>'
+            f'<td class="n">{s["multiple"]:g}×</td>'
+            f'<td class="n">~{_fmt_dollars_short(s["dollars"])}</td>'
+            f"<td>{_side_html(s['direction'])}</td>"
+            "</tr>"
+        )
+    count = len(detail["top"])
+    table = (
+        f'<table class="earn-history whale-prints"><caption>Largest {count} spike'
+        f"{'s' if count != 1 else ''}</caption>"
+        '<thead><tr><th scope="col">Minute (ET)</th><th scope="col" class="n">Volume</th>'
+        '<th scope="col" class="n">vs median</th><th scope="col" class="n">Approx. value</th>'
+        '<th scope="col">Direction</th></tr></thead>'
+        f"<tbody>{''.join(rows)}</tbody></table>"
+    )
+    note = (
+        f"1-minute bars from Yahoo Finance in the {html_lib.escape(session_label or 'latest session')} "
+        f"with volume at least {detail['spike_mult']:g}× the median minute. These are volume "
+        "spikes, not individual trades; direction is the minute's close vs its open. The first "
+        f"{OPEN_MINUTES} and last {CLOSE_MINUTES} minutes are heavy every day, so they're marked "
+        "open/close."
+    )
+    if detail["suspect_minutes"]:
+        note += (f" Yahoo's minute volumes are sometimes wrong: {detail['suspect_minutes']} "
+                 f"minute{'s' if detail['suspect_minutes'] != 1 else ''} holding over "
+                 f"{SUSPECT_SHARE_OF_DAY:.0%} of the day's volume were dropped as bad data.")
+    return (f'<div class="earn-panel whale-panel"><div class="earn-panel-cols">'
+            f"<section><h3>Whales Scan · volume spikes</h3>{summary}</section>"
+            f"<section>{table}</section></div>"
+            f'<p class="earn-note">{note}</p></div>')
+
+
+def _whales_panel(r: dict, session_label: str = "") -> str:
+    """The click-to-expand Whales Scan panel for one ticker."""
+    detail = _whale_detail(r)
+    if detail["source"] == SOURCE_MINUTE:
+        return _minute_panel(r, detail, session_label)
+    return _alpaca_panel(r, detail, session_label)
+
+
+def _flow_rows(df: pd.DataFrame, whales: dict, min_score: int) -> list[dict]:
+    """One row per --flow-tickers ticker for the watchlist table, saying where
+    else on the page it appears."""
+    by_ticker = {r["ticker"]: r for r in df.to_dict(orient="records")} if not df.empty else {}
+    rows = []
+    for ticker in whales.get("flow_tickers") or []:
+        row = {"ticker": ticker, **whales["fields"].get(ticker, {})}
+        scanned = by_ticker.get(ticker)
+        if scanned is None:
+            row["where"] = "Not in this scan"
+        elif scanned["side"] in ("SHORT", "LONG") and scanned["score"] >= min_score:
+            row["where"] = f"{scanned['side'].title()} table"
+        else:
+            row["where"] = "Scanned, below the cut"
+        rows.append(row)
+    return rows
+
+
 def _rows_for(df: pd.DataFrame, side: str, min_score: int = 3) -> tuple[list[dict], int]:
     """Candidates for one side (SHORT or LONG) with a confluence score of at
     least min_score. Returns (rows, total candidates on that side before the
@@ -686,7 +917,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   .res-miss { color: var(--miss); }
   .res-inline, .res-none { color: var(--text-muted); }
 
-  button.earn-toggle {
+  button.earn-toggle, button.whale-toggle {
     display: block;
     margin-top: 4px;
     padding: 1px 8px;
@@ -699,13 +930,27 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     font-weight: 500;
     cursor: pointer;
   }
-  button.earn-toggle:hover { color: var(--text); border-color: var(--text-muted); }
-  button.earn-toggle:focus-visible { outline: 2px solid var(--gold); outline-offset: 2px; }
-  button.earn-toggle[aria-expanded="true"] { color: var(--gold); border-color: var(--gold); }
+  button.earn-toggle:hover, button.whale-toggle:hover { color: var(--text); border-color: var(--text-muted); }
+  button.earn-toggle:focus-visible, button.whale-toggle:focus-visible { outline: 2px solid var(--gold); outline-offset: 2px; }
+  button.earn-toggle[aria-expanded="true"], button.whale-toggle[aria-expanded="true"] { color: var(--gold); border-color: var(--gold); }
 
-  tr.earn-detail[hidden] { display: none; }
-  tbody tr.earn-detail, tbody tr.earn-detail:hover { background: var(--panel); }
-  tbody tr.earn-detail > td {
+  /* Whales Scan: likely buy / up in green, likely sell / down in red. */
+  .flow-buy { color: var(--beat); }
+  .flow-sell { color: var(--miss); }
+  .flow-unclear { color: var(--text-muted); }
+  .tag.whale-window { background: rgba(107, 114, 128, 0.14); color: var(--text-muted); margin-left: 4px; }
+  tbody td.whales-cell {
+    font-family: 'Inter', sans-serif;
+    font-size: 0.78rem;
+    line-height: 1.7;
+    white-space: normal;
+    min-width: 12rem;
+  }
+
+  tr.earn-detail[hidden], tr.whale-detail[hidden] { display: none; }
+  tbody tr.earn-detail, tbody tr.earn-detail:hover,
+  tbody tr.whale-detail, tbody tr.whale-detail:hover { background: var(--panel); }
+  tbody tr.earn-detail > td, tbody tr.whale-detail > td {
     padding: 16px 20px 18px;
     font-family: 'Inter', sans-serif;
     font-size: 0.82rem;
@@ -751,7 +996,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     min-width: 15rem;
   }
   .table-scroll { overflow-x: auto; }
-  {% if show_earnings %}.wrap { max-width: 1560px; }{% endif %}
+  {% if show_earnings or show_whales %}.wrap { max-width: {{ 1760 if show_earnings and show_whales else 1560 }}px; }{% endif %}
 
   .empty-note { color: var(--text-muted); padding: 20px 14px; font-style: italic; }
 
@@ -837,6 +1082,18 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     {{ long_table }}
   </section>
 
+  {% if flow_table %}
+  <section class="panel">
+    <div class="panel-head">
+      <div>
+        <h2>Whales Scan watchlist</h2>
+        <div class="panel-sub">The tickers you asked for with --flow-tickers, whether or not they made the tables above</div>
+      </div>
+    </div>
+    {{ flow_table }}
+  </section>
+  {% endif %}
+
   <footer>
     <p>Click any of the cards at the top to list every stock in that category, whatever its score. The Short and Long tables only list candidates scoring {{ min_score }}/4 or higher.</p>
     <p>Signals come from price-only technical indicators (RSI-{{ rsi_period }}, {{ bb_period }}-day Bollinger Bands at {{ bb_std }}&sigma;, and {{ ma_periods }}-day moving averages) run against daily closing data. They flag stocks that look statistically stretched relative to their own recent history — not a prediction of what happens next, and not a recommendation to buy, sell, or trade any option. Verify a name's chart, news, earnings date, and options liquidity before acting, and size any position for the risk you're comfortable with.</p>
@@ -844,15 +1101,17 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     <p>The volume profile is approximated from daily bars (each day's volume spread across its high-low range) over the prior {{ vp_lookback }} trading days in {{ vp_rows }} price rows, excluding today so today's volume can't create the node it's tested against. A true profile uses intraday trades, so treat nodes as zones, and compare against your own chart's profile settings, since a different lookback can move the POC.</p>
     <p>The <b>Trigger</b> column is a same-day entry confirmation, separate from the RSI/Bollinger signal above it: it fires when price closes back <i>inside</i> a band it had closed outside of the day before, on volume at or above its {{ volume_avg_period }}-day average (currently &ge;{{ volume_ratio_min }}&times;). A <b>re-entry, low volume</b> tag means the price action happened but without that volume backing — weaker evidence. Rows with a confirmed trigger get a subtle highlight so they're easy to spot.</p>
     {% if show_earnings %}<p>The <b>Earnings</b> column is information only and doesn't affect the score or the sort order. It flags a report in the last {{ earnings_recent_days }} days or the next {{ earnings_soon_days }} days, and sorts by days until the next report. Click <b>View earnings details</b> for the full details and the last {{ earnings_history_quarters }} reported quarters, or hover the cell for a summary. Data comes from Yahoo Finance. Beat and miss compare EPS only, since Yahoo has no revenue estimates for past quarters; revenue in the details is the reported figure, in the company's reporting currency.</p>{% endif %}
+    {% if show_whales and whales_source == source_alpaca %}<p>The <b>Whales Scan</b> column lists single trades worth at least ${{ '{:,.0f}'.format(whales_min_dollars) }} in the {{ whales_session }}, from <b>Alpaca's SIP feed</b> (every US exchange plus off-exchange venues). <b>Buy/sell is an estimate</b> by the tick rule (a trade above the last different price counts as a likely buy), not who actually traded. Opening and closing auction prints are listed separately and not counted, and average-price, derivatively priced, contingent, late, out-of-sequence and corrected prints are left out. Large funds often split orders into many small pieces, so the Whales Scan won't catch everything. Information only: it doesn't affect the score or the sort order.</p>{% endif %}
+    {% if show_whales and whales_source == source_minute %}<p>The <b>Whales Scan</b> column uses <b>1-minute volume from Yahoo Finance</b>, because no Alpaca SIP data was available: it flags minutes in the {{ whales_session }} with volume at least {{ '%g'|format(whales_spike_mult) }}&times; the session's median minute. These are <b>volume spikes, not individual trades</b>, and up/down is an estimate from the minute's close vs its open. Yahoo's minute volumes are sometimes wrong, so treat spikes with care. Large funds often split orders into many small pieces, so the Whales Scan won't catch everything. Information only: it doesn't affect the score or the sort order.</p>{% endif %}
   </footer>
 
 </div>
 
 <script>
-  // A stock row can have an earnings detail row right after it, linked by
-  // data-detail-for="<ticker>". Sorting and filtering move and hide the stock
-  // rows, and take the detail row along. These look only at the table's own
-  // rows (tBodies/tHead), not the small quarter table inside a detail panel.
+  // A stock row can have detail rows right after it (earnings, Whales Scan),
+  // linked by data-detail-for="<ticker>". Sorting and filtering move and hide
+  // the stock rows, and take its detail rows along. These look only at the
+  // table's own rows (tBodies/tHead), not the small tables inside a panel.
   function stockRows(table) {
     return Array.from(table.tBodies[0].rows).filter(row => !row.hasAttribute('data-detail-for'));
   }
@@ -860,7 +1119,9 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     const details = new Map();
     Array.from(table.tBodies[0].rows).forEach(row => {
       const ticker = row.getAttribute('data-detail-for');
-      if (ticker !== null) details.set(ticker, row);
+      if (ticker === null) return;
+      if (!details.has(ticker)) details.set(ticker, []);
+      details.get(ticker).push(row);
     });
     return details;
   }
@@ -875,9 +1136,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       const ticker = row.getAttribute('data-ticker') || '';
       const display = ticker.includes(query) ? '' : 'none';
       row.style.display = display;
-      // Open/closed is the detail row's `hidden` attribute, so this keeps it.
-      const detail = details.get(ticker);
-      if (detail) detail.style.display = display;
+      // Open/closed is a detail row's `hidden` attribute, so this keeps it.
+      (details.get(ticker) || []).forEach(detail => { detail.style.display = display; });
     });
   }
   document.querySelectorAll('input.filter').forEach(inp => {
@@ -890,8 +1150,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     const details = detailRows(table);
     rows.forEach(row => {
       tbody.appendChild(row);
-      const detail = details.get(row.getAttribute('data-ticker'));
-      if (detail) tbody.appendChild(detail);
+      (details.get(row.getAttribute('data-ticker')) || []).forEach(detail => tbody.appendChild(detail));
     });
   }
 
@@ -924,13 +1183,19 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     });
   });
 
-  document.querySelectorAll('button.earn-toggle').forEach(button => {
+  // [closed label, open label] for each kind of expand button.
+  const toggleLabels = {
+    'earn-toggle': ['View earnings details', 'Hide earnings details'],
+    'whale-toggle': ['View whales scan', 'Hide whales scan'],
+  };
+  document.querySelectorAll('button.earn-toggle, button.whale-toggle').forEach(button => {
+    const labels = toggleLabels[button.classList.contains('whale-toggle') ? 'whale-toggle' : 'earn-toggle'];
     button.addEventListener('click', () => {
       const detail = document.getElementById(button.getAttribute('aria-controls'));
       if (!detail) return;
       const open = button.getAttribute('aria-expanded') !== 'true';
       button.setAttribute('aria-expanded', String(open));
-      button.textContent = open ? 'Hide earnings details' : 'View earnings details';
+      button.textContent = open ? labels[1] : labels[0];
       detail.hidden = !open;
     });
   });
@@ -973,8 +1238,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       rows.forEach(row => {
         const inCategory = (row.getAttribute('data-cats') || '').split(' ').includes(key);
         row.classList.toggle('off-cat', !inCategory);
-        const detail = details.get(row.getAttribute('data-ticker'));
-        if (detail) detail.classList.toggle('off-cat', !inCategory);
+        (details.get(row.getAttribute('data-ticker')) || [])
+          .forEach(detail => detail.classList.toggle('off-cat', !inCategory));
         if (inCategory) count += 1;
       });
 
@@ -1021,6 +1286,8 @@ TABLE_TEMPLATE = r"""
     {% for r in rows %}
     {% set has_details = show_earnings and r|has_earnings %}
     {% set detail_id = table_id ~ '-earnings-' ~ loop.index %}
+    {% set has_whales = show_whales and r|has_whales %}
+    {% set whale_id = table_id ~ '-whales-' ~ loop.index %}
     {# In the category panel every row starts hidden (off-cat) until a card shows its category. #}
     <tr class="{{ r.signal|lower|replace('_', '-') }}{{ ' has-trigger' if r.trigger in ('SHORT_TRIGGER', 'LONG_TRIGGER') else '' }}{{ ' off-cat' if category_mode else '' }}" data-ticker="{{ r.ticker }}"{% if category_mode %} data-cats="{{ r.categories }}" data-order="{{ loop.index }}"{% endif %}>
       <td class="ticker-cell"><a href="{{ r.ticker|chart_url }}" target="_blank" rel="noopener noreferrer">{{ r.ticker }}</a></td>
@@ -1031,11 +1298,11 @@ TABLE_TEMPLATE = r"""
       <td data-sort="{{ r.rsi }}">{{ '%.1f'|format(r.rsi) if r.rsi is not none else '—' }}</td>
       <td data-sort="{{ r.percent_b }}">{{ '%.2f'|format(r.percent_b) if r.percent_b is not none else '—' }}</td>
       <td>{{ r.trend }}</td>
-      <td data-sort="{{ r.pct_from_sma_50 }}">{{ r.pct_from_sma_50|pct }}</td>
       <td><span class="tag {{ r.signal|lower|replace('_', '-') }}">{{ signal_labels[r.signal] }}</span></td>
       <td data-sort="{{ r.volume_ratio }}">{% if r.vol_signal == 'BUYING' %}<span class="tag vol-buy">Buying {{ r.volume_ratio|ratio }}</span>{% elif r.vol_signal == 'SELLING' %}<span class="tag vol-sell">Selling {{ r.volume_ratio|ratio }}</span>{% else %}<span class="muted">{{ r.volume_ratio|ratio }}</span>{% endif %}</td>
       <td title="POC {{ r.poc|price }} ({{ r.poc_dist_pct|pct }} from close)">{% if r.vp_node == 'POC' %}<span class="tag node-poc">At POC {{ r.vp_node_price|price }}</span>{% elif r.vp_node == 'HVN' %}<span class="tag node-hvn">At HVN {{ r.vp_node_price|price }}</span>{% else %}<span class="muted">—</span>{% endif %}</td>
       {% if show_earnings %}<td class="earnings-cell" data-sort="{{ r.days_until_next if r.days_until_next is not none else '' }}" title="{{ r|earnings_tooltip|e }}">{{ r|earnings_cell }}{% if has_details %}<button type="button" class="earn-toggle" aria-expanded="false" aria-controls="{{ detail_id }}">View earnings details</button>{% endif %}</td>{% endif %}
+      {% if show_whales %}<td class="whales-cell" data-sort="{{ r.big_prints_dollars if r.big_prints_dollars is not none else '' }}" title="{{ r|whales_tooltip|e }}">{{ r|whales_cell }}{% if has_whales %}<button type="button" class="whale-toggle" aria-expanded="false" aria-controls="{{ whale_id }}">View whales scan</button>{% endif %}</td>{% endif %}
       <td><span class="tag {{ trigger_class.get(r.trigger, 'trig-none') }}">{{ trigger_labels.get(r.trigger, r.trigger) }}</span></td>
     </tr>
     {% if has_details %}
@@ -1043,9 +1310,42 @@ TABLE_TEMPLATE = r"""
       <td colspan="{{ columns|length }}">{{ r|earnings_panel }}</td>
     </tr>
     {% endif %}
+    {% if has_whales %}
+    <tr class="whale-detail {{ r.signal|lower|replace('_', '-') }}{{ ' off-cat' if category_mode else '' }}" id="{{ whale_id }}" data-detail-for="{{ r.ticker }}" hidden>
+      <td colspan="{{ columns|length }}">{{ r|whales_panel(whales_session) }}</td>
+    </tr>
+    {% endif %}
     {% else %}
     {# The category panel has its own empty message outside the table. #}
     {% if not category_mode %}<tr><td colspan="{{ columns|length }}" class="empty-note">No setups scored {{ min_score }}/4 or higher today.</td></tr>{% endif %}
+    {% endfor %}
+  </tbody>
+</table>
+</div>
+"""
+
+
+# The --flow-tickers watchlist: every ticker asked for, even ones that aren't
+# in the scan, with the same Whales Scan cell and expandable details.
+FLOW_TABLE_TEMPLATE = r"""
+<div class="table-scroll">
+<table id="flow-table" class="screen">
+  <thead>
+    <tr><th>Ticker</th><th>On this page</th><th data-numeric="1">Whales Scan</th></tr>
+  </thead>
+  <tbody>
+    {% for r in rows %}
+    {% set whale_id = 'flow-table-whales-' ~ loop.index %}
+    <tr data-ticker="{{ r.ticker }}">
+      <td class="ticker-cell"><a href="{{ r.ticker|chart_url }}" target="_blank" rel="noopener noreferrer">{{ r.ticker }}</a></td>
+      <td class="muted">{{ r.where }}</td>
+      <td class="whales-cell" data-sort="{{ r.big_prints_dollars if r.big_prints_dollars is not none else '' }}" title="{{ r|whales_tooltip|e }}">{{ r|whales_cell }}{% if r|has_whales %}<button type="button" class="whale-toggle" aria-expanded="false" aria-controls="{{ whale_id }}">View whales scan</button>{% endif %}</td>
+    </tr>
+    {% if r|has_whales %}
+    <tr class="whale-detail" id="{{ whale_id }}" data-detail-for="{{ r.ticker }}" hidden>
+      <td colspan="3">{{ r|whales_panel(whales_session) }}</td>
+    </tr>
+    {% endif %}
     {% endfor %}
   </tbody>
 </table>
@@ -1072,6 +1372,7 @@ def write_html_dashboard(
     min_score: int = 3,
     earnings_recent_days: int = 7,
     earnings_soon_days: int = 14,
+    whales: dict | None = None,
 ) -> str:
     env = Environment(loader=BaseLoader())
     env.filters["pct"] = _fmt_signed_pct
@@ -1082,8 +1383,15 @@ def write_html_dashboard(
     env.filters["earnings_tooltip"] = _earnings_tooltip
     env.filters["earnings_panel"] = _earnings_panel
     env.filters["has_earnings"] = _has_earnings
-    # --no-earnings leaves these columns out of the results altogether.
+    env.filters["whales_cell"] = _fmt_whales_cell
+    env.filters["whales_tooltip"] = _whales_tooltip
+    env.filters["whales_panel"] = _whales_panel
+    env.filters["has_whales"] = _has_whales
+    # --no-earnings / --no-flow leave these columns out of the results altogether.
     show_earnings = "earnings_status" in df.columns
+    show_whales = "big_prints_source" in df.columns
+    whales = whales or {}
+    whales_session = whales.get("session_label") or ""
     table_tpl = env.from_string(TABLE_TEMPLATE)
     page_tpl = env.from_string(HTML_TEMPLATE)
 
@@ -1098,8 +1406,10 @@ def write_html_dashboard(
             rows=rows,
             min_score=min_score,
             show_earnings=show_earnings,
+            show_whales=show_whales,
+            whales_session=whales_session,
             category_mode=category_mode,
-            columns=_table_columns(show_earnings, show_side=category_mode),
+            columns=_table_columns(show_earnings, show_side=category_mode, show_whales=show_whales),
             signal_labels=SIGNAL_LABELS,
             trigger_labels=TRIGGER_LABELS,
             trigger_class=TRIGGER_CSS_CLASS,
@@ -1143,6 +1453,19 @@ def write_html_dashboard(
         short_table=render_table("short-table", short_rows),
         long_table=render_table("long-table", long_rows),
         category_table=render_table("category-table", _category_rows(df, masks), category_mode=True),
+        show_whales=show_whales,
+        whales_source=whales.get("source"),
+        whales_session=whales_session or "latest session",
+        whales_min_dollars=whales.get("min_dollars", 1_000_000),
+        whales_spike_mult=whales.get("spike_mult", 10),
+        source_alpaca=SOURCE_ALPACA,
+        source_minute=SOURCE_MINUTE,
+        flow_table=(
+            env.from_string(FLOW_TABLE_TEMPLATE).render(
+                rows=_flow_rows(df, whales, min_score), whales_session=whales_session,
+            )
+            if show_whales and whales.get("flow_tickers") else ""
+        ),
     )
 
     Path(output_path).write_text(html, encoding="utf-8")

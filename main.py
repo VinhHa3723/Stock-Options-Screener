@@ -34,6 +34,7 @@ from tickers import get_universe
 from screener import run_screen
 from report import write_csv, write_html_dashboard
 from earnings import add_earnings
+from whales import add_whales, console_summary, parse_flow_tickers
 
 
 def parse_args():
@@ -132,10 +133,10 @@ def parse_args():
     p.add_argument(
         "--min-score",
         type=int,
-        default=3,
+        default=2,
         choices=[0, 1, 2, 3, 4],
         help="Only show candidates with at least this confluence score (out "
-        "of 4) in the dashboard (default: 3, i.e. 3/4 and 4/4 only). Use 4 "
+        "of 4) in the dashboard (default: 2, i.e. 2/4, 3/4, and 4/4 only). Use 4 "
         "for full confluence only, or 0 to show everything. The CSV always "
         "keeps every ticker.",
     )
@@ -154,6 +155,27 @@ def parse_args():
         "--earnings-soon-days", type=int, default=14,
         help="Flag a candidate UPCOMING if its next report is within this "
         "many calendar days (default: 14)",
+    )
+    p.add_argument(
+        "--no-flow",
+        action="store_true",
+        help="Skip the Whales Scan entirely: no requests, no Whales Scan "
+        "column, and no big_prints columns in the CSV",
+    )
+    p.add_argument(
+        "--flow-tickers", default=None,
+        help="Extra tickers to run the Whales Scan on, comma-separated "
+        "(e.g. PLTR,AAPL), on top of the dashboard's candidates",
+    )
+    p.add_argument(
+        "--block-min-dollars", type=float, default=1_000_000,
+        help="A single trade worth at least this much (price x shares) counts "
+        "as a big print (default: 1000000)",
+    )
+    p.add_argument(
+        "--spike-mult", type=float, default=10.0,
+        help="Fallback without Alpaca SIP: flag 1-minute bars with volume at "
+        "least this multiple of the session's median minute (default: 10)",
     )
     p.add_argument(
         "--no-open",
@@ -211,6 +233,19 @@ def main():
             soon_days=args.earnings_soon_days,
         )
 
+    # Also information only: big single trades for the same candidates.
+    whales_info = None
+    if not args.no_flow:
+        results, whales_info = add_whales(
+            results,
+            args.min_score,
+            flow_tickers=parse_flow_tickers(args.flow_tickers),
+            min_dollars=args.block_min_dollars,
+            spike_mult=args.spike_mult,
+        )
+        if whales_info["notice"]:
+            print(whales_info["notice"], file=sys.stderr)
+
     timestamp = dt.datetime.now().strftime("%Y%m%d_%H%M")
     csv_path = out_dir / f"scan_results_{timestamp}.csv"
     html_path = out_dir / f"dashboard_{timestamp}.html"
@@ -243,6 +278,7 @@ def main():
         min_score=args.min_score,
         earnings_recent_days=args.earnings_recent_days,
         earnings_soon_days=args.earnings_soon_days,
+        whales=whales_info,
     )
 
     counts = results["signal"].value_counts().to_dict()
@@ -268,10 +304,10 @@ def main():
         recent = int(statuses.str.contains("JUST_REPORTED").sum())
         print(f"Earnings within {args.earnings_soon_days} days: {soon} candidates · "
               f"Reported in last {args.earnings_recent_days} days: {recent}")
+    if whales_info is not None:
+        print(console_summary(whales_info))
 
-    # Also save fixed-name copies so you can bookmark ONE file/tab and just
-    # refresh it after future runs, instead of hunting for the newest
-    # timestamped file in the output folder each time.
+    
     latest_csv = out_dir / "scan_results_latest.csv"
     latest_html = out_dir / "dashboard_latest.html"
     shutil.copyfile(csv_path, latest_csv)
